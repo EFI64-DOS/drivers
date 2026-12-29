@@ -8,10 +8,11 @@ typedef enum _DiskBusType {
     DISK_BUS_IDE_PIO,
     DISK_BUS_AHCI_SATA,
     DISK_BUS_VIRTIO_SCSI,
-    DISK_BUS_FIREWIRE
+    DISK_BUS_FIREWIRE,
+    DISK_BUS_USB
 } DiskBusType;
 
-// Scans PCI buses for AHCI, IDE, VirtIO-SCSI or FireWire controllers and initializes the available drives
+// Scans PCI buses for AHCI, IDE, VirtIO-SCSI, FireWire or USB controllers and initializes the available drives
 BOOLEAN DiskControllerInit(VOID);
 
 // Returns the active controller type detected during DiskControllerInit()

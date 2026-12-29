@@ -9,6 +9,7 @@
 #include <dev/ata/ata.h>
 #include <dev/ahci/ahci.h>
 #include <dev/pci/pci_scan.h>
+#include <dev/usb/usb.h>
 #include <string.h>
 #ifdef EFI64DOS_FIREWIRE
 #include <dev/firewire/fw.h>
@@ -58,11 +59,14 @@ BOOLEAN DiskControllerInit(VOID) {
 #ifdef EFI64DOS_FIREWIRE
     FireWireInit();
 #endif
+    unsigned beforeUsb = scsiCount;
+    UsbStorageInit();
     ahciCount = AhciDiskCount();
     if (ideCount) gActiveBus = DISK_BUS_IDE_PIO;
     else if (ahciCount) gActiveBus = DISK_BUS_AHCI_SATA;
     else if (virtioDisks) gActiveBus = DISK_BUS_VIRTIO_SCSI;
-    else if (scsiCount) gActiveBus = DISK_BUS_FIREWIRE;
+    else if (beforeUsb) gActiveBus = DISK_BUS_FIREWIRE;
+    else if (scsiCount) gActiveBus = DISK_BUS_USB;
     return DiskCount() != 0;
 }
 DiskBusType DiskGetActiveBus(VOID) {

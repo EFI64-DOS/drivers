@@ -14,6 +14,8 @@ The interfaces and build target are specific to EFI64-DOS.
 | `sys/cam/scsi` | SCSI discovery, command construction and transfers |
 | `sys/dev/pci` | PCI class enumeration shared by storage and Ethernet |
 | `sys/geom` | Disk numbering, storage discovery, dispatch and write-through cache |
+| `sys/dev/usb/controller` | EHCI asynchronous schedule and xHCI command, event and endpoint rings |
+| `sys/dev/usb/storage` | USB Mass Storage Bulk-Only Transport and SCSI binding |
 | `sys/dev/atkbdc` | PS/2 keyboard, mouse and controller reset |
 | `sys/dev/vt/hw/fb` | Framebuffer console, ANSI rendering and cursor |
 | `sys/dev/uart` | COM1 serial console |
@@ -70,6 +72,32 @@ Disk indices follow IDE and AHCI disks. Optical drives have their own index
 space. The block cache and Setup use the existing disk API. Disks require
 512-byte sectors and a capacity representable in 32 bits of sectors.
 Hotplug, physical SAS adapters and VirtIO block devices are unsupported.
+
+### USB mass storage
+
+The [USB core](sys/dev/usb/usb.c) discovers PCI xHCI and EHCI controllers
+at boot. Plug devices directly into root ports before startup. xHCI handles
+full-, high- and SuperSpeed devices. EHCI handles high-speed devices.
+Firmware must support the boot device until the kernel takes ownership.
+
+The [mass-storage driver](sys/dev/usb/storage/umass.c) selects a transparent
+SCSI interface using Bulk-Only Transport (class 08, subclass 06, protocol
+50 hex) in the first configuration, alternate setting zero. It probes
+each reported LUN separately. The existing SCSI layer handles capacity,
+serial numbers, reads, writes and flushes. Writable disks use 512-byte
+logical sectors. Optical drives use read-only 2048-byte sectors.
+USB units follow the other SCSI units in the disk list.
+
+Each controller polls one transfer at a time using a 16 KiB DMA buffer.
+A USB command failure triggers REQUEST SENSE. Transport errors use reset
+recovery and clear both bulk endpoints without repeating a failed write.
+Memory must be identity-mapped and DMA-coherent. For 32-bit controllers
+with a high kernel heap, a bounded 128 KiB fallback pool is available
+when the kernel image is below 4 GiB.
+
+External hubs, UAS, hotplug and USB HID are unsupported. Do not disconnect
+mounted drives. Controller takeover can interrupt firmware USB keyboard
+emulation. Use PS/2 or serial input. See the [QEMU instructions](https://github.com/EFI64-DOS/system#usb-mass-storage-in-qemu).
 
 ### Experimental FireWire storage
 
