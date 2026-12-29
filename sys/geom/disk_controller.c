@@ -16,18 +16,42 @@
 #endif
 
 #define MAX_DISKS 24
+static int online;
 static unsigned ideCount, ahciCount;
 static ScsiDevice scsi[MAX_DISKS],packet;
 static unsigned scsiCount,scsiCdCount;
 static const ScsiDevice *selectedCd;
 
 void DiskRegisterScsi(const ScsiDevice *dev) {
-    if (scsiCount+scsiCdCount>=MAX_DISKS) return;
     int optical=dev->blockSize==2048;
-    unsigned slot=optical ? MAX_DISKS-1-scsiCdCount++ : scsiCount++;
+    unsigned slot=0, count=optical?scsiCdCount:scsiCount;
+    while (slot<count && scsi[optical?MAX_DISKS-1-slot:slot].submit) slot++;
+    if (slot==count) {
+        if (scsiCount+scsiCdCount>=MAX_DISKS) return;
+        if (optical) scsiCdCount++;
+        else scsiCount++;
+    }
+    if (optical) slot=MAX_DISKS-1-slot;
     scsi[slot]=*dev;
     FsSerialPrintf("SCSI: target %u LUN %u %s %s, %u blocks of %u bytes\n",
                    dev->target,dev->lun,dev->model,dev->serial,dev->blocks,dev->blockSize);
+    if (online && !optical) FsDiskAttached(ideCount+ahciCount+slot);
+}
+
+// Preserve all other disk numbers and invalidate before reusing a slot.
+void DiskRemoveScsi(void *host) {
+    for (unsigned i=0;i<MAX_DISKS;i++) {
+        if (scsi[i].host!=host) continue;
+        if (i<scsiCount) {
+            unsigned disk=ideCount+ahciCount+i;
+            DiskInvalidate(disk,0,UINT32_MAX);
+            FsDiskDetached(disk);
+        }
+        if (selectedCd==scsi+i) selectedCd=NULL;
+        scsi[i]=(ScsiDevice){0};
+    }
+    while (scsiCount && !scsi[scsiCount-1].submit) scsiCount--;
+    while (scsiCdCount && !scsi[MAX_DISKS-scsiCdCount].submit) scsiCdCount--;
 }
 
 static unsigned ataCount(void) { return ideCount+ahciCount; }
@@ -67,6 +91,7 @@ BOOLEAN DiskControllerInit(VOID) {
     else if (virtioDisks) gActiveBus = DISK_BUS_VIRTIO_SCSI;
     else if (beforeUsb) gActiveBus = DISK_BUS_FIREWIRE;
     else if (scsiCount) gActiveBus = DISK_BUS_USB;
+    online=1;
     return DiskCount() != 0;
 }
 DiskBusType DiskGetActiveBus(VOID) {
@@ -87,6 +112,7 @@ BOOLEAN DiskIdentify(unsigned disk, UINT32 *sectors, char model[41], char serial
     if (disk>=ataCount()) {
         // Setup calls DiskIdentify again immediately before writing.
         const ScsiDevice *d=&scsi[disk-ataCount()];
+        if (!d->submit) return FALSE;
         ScsiDevice current=*d;
         current.serial[0]=0;
         if (!ScsiProbe(&current) || current.blocks!=d->blocks ||
@@ -188,7 +214,7 @@ BOOLEAN DiskReadSectors(unsigned disk,UINT64 lba,UINT32 count,VOID *buffer) {
 BOOLEAN DiskFlush(unsigned disk) {
     if (disk>=DiskCount()) return FALSE;
     if (disk<ideCount) return TRUE; // IDE writes already flush.
-    if (disk>=ataCount()) return ScsiFlush(&scsi[disk-ataCount()]);
+    if (disk>=ataCount()) return scsi[disk-ataCount()].submit && ScsiFlush(&scsi[disk-ataCount()]);
     return AhciFlush(disk - ideCount);
 }
 
@@ -209,6 +235,7 @@ BOOLEAN DiskSelectCd(unsigned index) {
     selectedCd=NULL;
     if (index>=DiskCdSlots()) return FALSE;
     if (index>=4+AhciCdCount()) {
+        if (!scsi[MAX_DISKS-1-(index-4-AhciCdCount())].submit) return FALSE;
         selectedCd=&scsi[MAX_DISKS-1-(index-4-AhciCdCount())];
         return TRUE;
     }

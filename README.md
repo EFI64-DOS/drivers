@@ -14,7 +14,7 @@ The interfaces and build target are specific to EFI64-DOS.
 | `sys/cam/scsi` | SCSI discovery, command construction and transfers |
 | `sys/dev/pci` | PCI class enumeration shared by storage and Ethernet |
 | `sys/geom` | Disk numbering, storage discovery, dispatch and write-through cache |
-| `sys/dev/usb/controller` | EHCI periodic and asynchronous schedules and xHCI command, event and endpoint rings |
+| `sys/dev/usb/controller` | xHCI rings, EHCI schedules and UHCI companion support |
 | `sys/dev/usb/storage` | USB Mass Storage Bulk-Only Transport and SCSI binding |
 | `sys/dev/atkbdc` | PS/2 keyboard, mouse and controller reset |
 | `sys/dev/vt/hw/fb` | Framebuffer console, ANSI rendering and cursor |
@@ -85,8 +85,12 @@ this way. USB input remains active during PS/2 recovery.
 ### USB mass storage
 
 The [USB core](sys/dev/usb/usb.c) discovers PCI xHCI and EHCI controllers
-at boot. Plug devices directly into root ports before startup. xHCI handles
-full-, high- and SuperSpeed devices. EHCI handles high-speed devices.
+at boot. The kernel I/O worker checks root and hub ports about every
+250 ms. It powers hub ports, resets new devices and removes children
+before their parent hub. xHCI uses route strings for downstream devices.
+EHCI handles high-speed devices and split transfers through high-speed
+hubs. Full- and low-speed root devices need a UHCI companion or xHCI.
+OHCI companions are unsupported.
 Firmware must support the boot device until the kernel takes ownership.
 
 The [mass-storage driver](sys/dev/usb/storage/umass.c) selects a transparent
@@ -104,12 +108,23 @@ Memory must be identity-mapped and DMA-coherent. For 32-bit controllers
 with a high kernel heap, a bounded 128 KiB fallback pool is available
 when the kernel image is below 4 GiB.
 
-[Boot-protocol HID](sys/dev/usb/hid.c) uses xHCI interrupt endpoints or
-the EHCI periodic schedule. Plug keyboards and relative mice directly into
-root ports before boot. EHCI supports high-speed devices only. Low and
-full-speed keyboards and mice need xHCI. The input worker polls completed
-reports and feeds the normal keyboard and pointer queues alongside PS/2.
-External hubs, UAS and hotplug are unsupported. Keep mounted drives attached.
+[Boot-protocol HID](sys/dev/usb/hid.c) feeds the normal keyboard and
+relative pointer queues alongside PS/2. Removing a device releases its
+held keys and buttons. UAS and arbitrary HID report layouts are unsupported.
+
+The kernel scans newly attached disks for EFS and FAT partitions. Check
+`ls /mnt` for the assigned letters. On removal, the kernel invalidates
+the disk cache, queued writes and open file handles for that device.
+Other disks retain their numbers. Close files and finish writes before
+disconnecting media. Pulling a disk during writes can lose data. Keep
+boot and active installation media attached.
+
+The port tree supports up to five external hub tiers and 15 ports per
+hub. Controller slots, DMA space and available drive letters can further
+limit enumeration. Run `python3 drivers/tests/usb_hotplug.py cmake-build-debug`
+from the workspace after building `bootdisk`. The test uses PS/2-disabled
+QEMU snapshots and disposable EFS images. It checks keyboard input, mouse
+enumeration, repeated disk removal and writes to replacement disks.
 See the [QEMU instructions](https://github.com/EFI64-DOS/system#usb-mass-storage-in-qemu).
 
 ### Experimental FireWire storage

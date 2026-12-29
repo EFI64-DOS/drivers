@@ -101,19 +101,9 @@ static int endpoints(UsbDevice *d,unsigned size) {
     return match && d->bulk[BULK_IN].packet && d->bulk[BULK_OUT].packet;
 }
 
-void UsbEnumerate(UsbDevice *d,const char *name) {
+void UsbStorageAttach(UsbDevice *d,const char *name,unsigned size) {
     uint8_t *b=d->buffer;
-    if (UsbControl(d,0x80,6,0x100,0,8)!=8 || b[0]<18 || b[1]!=1) return;
-    if (d->speed==1 && d->mps!=b[7]) {
-        if (b[7]!=16 && b[7]!=32 && b[7]!=64) return;
-        d->mps=b[7];
-        if (!d->packetSize || !d->packetSize(d)) return;
-    }
-    if (UsbControl(d,0x80,6,0x200,0,9)!=9 || b[0]!=9 || b[1]!=2) return;
-    unsigned size=b[2]|b[3]<<8;
-    if (size<9 || size>USB_IO || UsbControl(d,0x80,6,0x200,0,size)!=(int)size ||
-        b[0]!=9 || b[1]!=2) return;
-    if (!endpoints(d,size)) { UsbHidAttach(d,name,size); return; }
+    if (!endpoints(d,size)) return;
     uint8_t config=b[5];
     if (!config || !d->configure(d) || UsbControl(d,0,9,config,0,0)!=0) return;
     int rc=UsbControl(d,0xa1,0xfe,0,d->interface,1);
@@ -127,6 +117,7 @@ void UsbEnumerate(UsbDevice *d,const char *name) {
         for (unsigned attempt=0;attempt<3;attempt++) {
             if (ScsiProbe(&dev)) {
                 DiskRegisterScsi(&dev);
+                d->storage=1;
                 break;
             }
             if (attempt<2) UsbDelay(150);

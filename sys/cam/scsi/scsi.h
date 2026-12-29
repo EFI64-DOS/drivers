@@ -24,4 +24,5 @@ int ScsiFlush(const ScsiDevice *dev);
 
 // Register supported devices during the existing PCI scan.
 void VirtioScsiInit(uint16_t bdf);
+void DiskRemoveScsi(void *host);
 void DiskRegisterScsi(const ScsiDevice *dev);

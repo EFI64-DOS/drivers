@@ -23,6 +23,7 @@ typedef struct {
     int dead;
     uint32_t *frames;
     unsigned periodic;
+    UsbBus bus;
 } Ehci;
 typedef struct {
     UsbDevice usb;
@@ -74,6 +75,10 @@ static int transfer(UsbDevice *d,const UsbSetup *setup,unsigned pipe,unsigned by
     head->next=address(head)|2;
     head->endpoint=d->address|(ep<<8)|(2<<12)|(3<<14)|(mps<<16)|(4u<<28);
     head->route=1u<<30;
+    if (d->speed<3) {
+        head->endpoint=(head->endpoint&~(3u<<12))|((d->speed==2)<<12)|(setup?1u<<27:0);
+        head->route|=(d->tt<<16)|(d->ttPort<<23);
+    }
     head->overlay.next=address(first);
     head->overlay.alt=1;
     __asm__ volatile("sfence" ::: "memory");
@@ -97,7 +102,7 @@ static int transfer(UsbDevice *d,const UsbSetup *setup,unsigned pipe,unsigned by
 }
 
 static int configure(UsbDevice *d) {
-    return d->bulk[0].packet==512 && d->bulk[1].packet==512;
+    return d->speed==1 || (d->bulk[0].packet==512 && d->bulk[1].packet==512);
 }
 static int clear(UsbDevice *d,unsigned pipe) {
     ((Device *)d)->toggle[pipe]=0;
@@ -136,22 +141,22 @@ static int interruptIn(UsbInput *in) {
     Ehci *h=((Device *)in->device)->host;
     Interrupt *q=UsbDma(sizeof *q,256,1);
     if (!q) return 0;
-    if (!h->frames) {
-        h->frames=UsbDma(4096,4096,1);
-        if (!h->frames) return 0;
-        for (unsigned i=0;i<1024;i++) h->frames[i]=1;
-        *UsbReg(h->op,20)=address(h->frames);
-    }
     *UsbReg(h->op,CMD)=RUN;
     if (!UsbWait(UsbReg(h->op,STATUS),1<<14,0,100)) return 0;
     // Hardware maintains the interrupt toggle in the QH. Shorter periods
     // share the tail of the power-of-two periodic schedule.
-    unsigned period=1u<<(in->interval-1);
+    unsigned period=in->device->speed<3?8:1u<<(in->interval-1);
     unsigned mask=period==1?255:period==2?85:period==4?17:1;
     unsigned stride=period<8?1:period/8;
     if (stride>1024) stride=1024;
     q->head.endpoint=in->device->address|(in->endpoint<<8)|(2<<12)|(in->packet<<16);
     q->head.route=(1u<<30)|mask;
+    if (in->device->speed<3) {
+        stride=1;
+        while (stride*2<=in->interval) stride*=2;
+        q->head.endpoint=(q->head.endpoint&~(3u<<12))|((in->device->speed==2)<<12);
+        q->head.route=(1u<<30)|1|(0x1c<<8)|(in->device->tt<<16)|(in->device->ttPort<<23);
+    }
     q->head.overlay.alt=1;
     in->pipe=q;
     in->report=q->report;
@@ -177,31 +182,68 @@ static int interruptIn(UsbInput *in) {
     return 1;
 }
 
-static void probe(Ehci *h,unsigned index) {
-    volatile uint32_t *port=UsbReg(h->op,PORT+index*4);
-    if (!(*port&1) || (*port&0x2000)) return;
+static Ehci *controller(UsbBus *bus) {
+    return (Ehci *)((uint8_t *)bus - offsetof(Ehci,bus));
+}
+static unsigned rootStatus(UsbBus *bus,unsigned p) {
+    Ehci *h=controller(bus);
+    volatile uint32_t *port=UsbReg(h->op,PORT+4*(p-1));
+    unsigned v=*port;
+    if (h->dead || (v&0x2000)) return 0;
+    if (v&2) *port=(v&~0x2a)|2;
+    return (v&1)|((v&2)<<15);
+}
+
+static unsigned reset(UsbBus *bus,unsigned p) {
+    Ehci *h=controller(bus);
+    volatile uint32_t *port=UsbReg(h->op,PORT+4*(p-1));
+    if (!(*port&1) || (*port&0x2000)) return 0;
     *port=(*port&~0x2eu)|0x100;
     UsbDelay(55);
     *port &= ~0x12eu;
-    if (!UsbWait(port,0x100,0,100)) return;
+    if (!UsbWait(port,0x100,0,100)) return 0;
     UsbDelay(15);
-    if (!(*port&4)) {
-        // Full/low speed devices require a companion controller.
-        *port |= 0x2000;
-        return;
+    if (*port&4) return 3;
+    *port|=0x2000;
+    return 0;
+}
+
+static int removeDevice(UsbDevice *d) {
+    Ehci *h=((Device *)d)->host;
+    if (!h->periodic) return !h->dead;
+    *UsbReg(h->op,CMD)=RUN;
+    if (!UsbWait(UsbReg(h->op,STATUS),1<<14,0,100)) { h->dead=1; return 0; }
+    for (unsigned i=0;i<1024;i++) {
+        uint32_t *link=&h->frames[i];
+        while (!(*link&1)) {
+            Interrupt *q=(void *)(uintptr_t)(*link&~31u);
+            if ((q->head.endpoint&127)==d->address) *link=q->head.next;
+            else link=&q->head.next;
+        }
     }
+    __asm__ volatile("sfence" ::: "memory");
+    *UsbReg(h->op,CMD)=RUN|h->periodic;
+    return 1;
+}
+
+static UsbDevice *addressDevice(UsbBus *bus,UsbDevice *parent,unsigned p,unsigned speed) {
+    Ehci *h=controller(bus);
+    unsigned addr=1;
+    while (addr<=32 && bus->devices[addr-1]) ++addr;
+    if (addr>32) return NULL;
     Device *dev=UsbDma(sizeof *dev,16,1);
-    if (!dev) return;
+    if (!dev) return NULL;
     dev->host=h;
-    dev->usb=(UsbDevice){.port=index+1,.speed=3,.mps=64,.buffer=h->buffer,
-                         .transfer=transfer,.interruptIn=interruptIn,.configure=configure,.clear=clear};
-    if (UsbControl(&dev->usb,0,5,index+1,0,0)!=0) {
-        *port &= ~4u;
-        return;
+    dev->usb=(UsbDevice){.port=parent?parent->port:p,.speed=speed,.mps=speed==3?64:8,
+        .buffer=h->buffer,.transfer=transfer,.interruptIn=interruptIn,.configure=configure,.clear=clear};
+    if (parent && speed<3) {
+        dev->usb.tt=parent->speed==3?parent->address:parent->tt;
+        dev->usb.ttPort=parent->speed==3?p:parent->ttPort;
     }
+    if (UsbControl(&dev->usb,0,5,addr,0,0)!=0) return NULL;
     UsbDelay(3);
-    dev->usb.address=index+1;
-    UsbEnumerate(&dev->usb,"EHCI");
+    dev->usb.address=addr;
+    return &dev->usb;
 }
 
 void EhciStart(uint16_t pci,uintptr_t base) {
@@ -240,5 +282,11 @@ void EhciStart(uint16_t pci,uintptr_t base) {
     *UsbReg(op,ROUTE)=1;
     if (params&16) for (unsigned i=0;i<ports;i++) *UsbReg(op,PORT+4*i)|=4096;
     UsbDelay(100);
-    for (unsigned i=0;i<ports && !h->dead;i++) probe(h,i);
+    h->frames=UsbDma(4096,4096,1);
+    if (!h->frames) return;
+    for (unsigned i=0;i<1024;i++) h->frames[i]=1;
+    *UsbReg(h->op,20)=address(h->frames);
+    h->bus=(UsbBus){.name="EHCI",.ports=ports,.status=rootStatus,.reset=reset,
+        .address=addressDevice,.remove=removeDevice};
+    UsbRegister(&h->bus);
 }

@@ -30,7 +30,30 @@ typedef struct UsbInput {
     uint8_t repeat;
 } UsbInput;
 int UsbHidAttach(UsbDevice *d, const char *name, unsigned size);
+typedef struct UsbBus {
+    struct UsbBus *next;
+    const char *name;
+    unsigned ports;
+    int quarantine;
+    unsigned (*status)(struct UsbBus *, unsigned); // connected, changed
+    unsigned (*reset)(struct UsbBus *, unsigned); // returns speed
+    UsbDevice *(*address)(struct UsbBus *, UsbDevice *, unsigned, unsigned);
+    int (*remove)(UsbDevice *);
+    int (*hub)(UsbDevice *);
+    UsbDevice *devices[32];
+} UsbBus;
+void UsbRegister(UsbBus *bus);
+void UsbPoll(void);
+int UsbScanning(void);
+void UsbHidDetach(UsbDevice *);
+
+void UhciStart(uint16_t pci);
 struct UsbDevice {
+    UsbBus *bus;
+    UsbDevice *parent;
+    unsigned downstream, ports, depth, route, tt, ttPort;
+    unsigned storage, pool, lost;
+
     unsigned port, speed, address, mps;
     uint8_t interface;
     UsbEndpoint bulk[2]; // OUT, IN
@@ -43,7 +66,7 @@ struct UsbDevice {
     int (*packetSize)(UsbDevice *);
 };
 void UsbInit(void);
-void UsbEnumerate(UsbDevice *d, const char *name);
+void UsbStorageAttach(UsbDevice *,const char *,unsigned);
 void EhciStart(uint16_t pci,uintptr_t base);
 void XhciStart(uint16_t pci,uintptr_t base);
 int UsbControl(UsbDevice *d,uint8_t type,uint8_t request,uint16_t value,uint16_t index,uint16_t length);

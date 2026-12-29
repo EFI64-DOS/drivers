@@ -48,6 +48,7 @@ static void keyboard(UsbInput *in, const uint8_t *next) {
 }
 
 void UsbInputPoll(void) {
+    if (UsbScanning()) return;
     static const uint8_t released[8];
     for (unsigned i=0;i<count;i++) {
         UsbInput *in=&inputs[i];
@@ -72,10 +73,11 @@ void UsbInputPoll(void) {
 }
 
 int UsbHidAttach(UsbDevice *d,const char *name,unsigned size) {
-    unsigned first=count,end=count,protocol=0,iface=0,config=d->buffer[5],used=0;
+    UsbInput pending[16];
+    unsigned end=0,protocol=0,iface=0,config=d->buffer[5],used=0;
     if (!config || !d->interruptIn) return 0;
     // Save all matching descriptors before control transfers reuse the buffer.
-    for (unsigned pos=0;pos+2<=size && end<24;) {
+    for (unsigned pos=0;pos+2<=size && end<16;) {
         uint8_t *p=d->buffer+pos;
         unsigned len=p[0];
         if (len<2 || len>size-pos) return 0;
@@ -88,22 +90,42 @@ int UsbHidAttach(UsbDevice *d,const char *name,unsigned size) {
             unsigned ep=p[2]&15, packet=p[4]|(p[5]<<8);
             if (!ep || (used&(1u<<ep)) || packet<(protocol==1?8:3) || packet>64 ||
                 !p[6] || (d->speed>=3 && p[6]>16)) return 0;
-            inputs[end++]=(UsbInput){.device=d,.endpoint=ep,.packet=packet,.interval=p[6],
+            pending[end++]=(UsbInput){.device=d,.endpoint=ep,.packet=packet,.interval=p[6],
                                       .protocol=protocol,.interface=iface};
             used|=1u<<ep;
             protocol=0;
         }
         pos+=len;
     }
-    if (end==first || UsbControl(d,0,9,config,0,0)!=0) return 0;
-    for (unsigned i=first;i<end;i++) {
-        UsbInput *in=&inputs[i];
+    if (!end || UsbControl(d,0,9,config,0,0)!=0) return 0;
+    for (unsigned i=0;i<end;i++) {
+        unsigned slot=0;
+        while (slot<24 && inputs[slot].device) slot++;
+        if (slot==24) break;
+        UsbInput *in=&inputs[slot];
+        *in=pending[i];
+        if (count<=slot) count=slot+1;
         if (UsbControl(d,0x21,11,0,in->interface,0)!=0) continue; // SET_PROTOCOL boot
         UsbControl(d,0x21,10,0,in->interface,0); // report changes only
         if (d->interruptIn(in))
             FsSerialPrintf("USB: %s port %u HID %s\n",name,d->port,in->protocol==1?"keyboard":"mouse");
         else in->poll=NULL;
     }
-    count=end;
+
     return 1;
+}
+
+void UsbHidDetach(UsbDevice *device) {
+    static const uint8_t released[8];
+    uint8_t buttons=0;
+    int mouse=0;
+    for (unsigned i=0;i<count;i++) {
+        UsbInput *in=&inputs[i];
+        if (in->device==device) {
+            if (in->protocol==1) keyboard(in,released);
+            else mouse=1;
+            memset(in,0,sizeof *in);
+        } else if (in->protocol==2) buttons|=in->previous[0];
+    }
+    if (mouse) MouseUsbReport(0,0,buttons);
 }

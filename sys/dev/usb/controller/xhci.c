@@ -9,7 +9,7 @@ enum {
     ENABLE_SLOT=9, DISABLE_SLOT=10, ADDRESS_DEVICE=11, CONFIGURE_EP=12,
     EVALUATE=13, RESET_EP=14, SET_DEQUEUE=16,
     TRANSFER_EVENT=32, COMMAND_EVENT=33, PORT_EVENT=34,
-    TRBS=64, SLOTS=16, IOC=32, IMMEDIATE=64, DIR_IN=1<<16
+    TRANSFER_TIMEOUT=-4, TRBS=64, SLOTS=16, IOC=32, IMMEDIATE=64, DIR_IN=1<<16
 };
 typedef struct {
     uint64_t pointer;
@@ -22,6 +22,8 @@ typedef struct {
     unsigned pos, cycle;
 } Ring;
 typedef struct {
+    UsbBus bus;
+    unsigned slots;
     uintptr_t op, door, interrupter;
     unsigned stride, low, dead;
     uint64_t *dcbaa;
@@ -142,6 +144,9 @@ static int consumeEvents(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned by
         else if (code!=1) return USB_ERROR;
         if (ptr==(uintptr_t)last) return count;
     }
+    // A detached device may never complete its data TD. Stop just its
+    // slot before the shared controller buffer can be reused.
+    if (ep && !(*UsbReg(h->op,USBSTS)&5)) return TRANSFER_TIMEOUT;
     return failed(h);
 }
 
@@ -177,7 +182,7 @@ static int transfer(UsbDevice *d,const UsbSetup *setup,unsigned pipe,unsigned by
     Xhci *h=dev->host;
     unsigned index=setup ? 0 : 1+pipe, ep=setup ? 1 : endpoint(d,pipe);
     Ring *r=&dev->ring[index];
-    if (h->dead || !(*UsbReg(h->op,PORTSC+16*(d->port-1))&2)) return USB_ERROR;
+    if (d->lost || h->dead || !(*UsbReg(h->op,PORTSC+16*(d->port-1))&2)) return USB_ERROR;
     Trb *last;
     if (setup) {
         uint64_t packet;
@@ -194,6 +199,12 @@ static int transfer(UsbDevice *d,const UsbSetup *setup,unsigned pipe,unsigned by
     h->waiting=1;
     *UsbReg(h->door,4*d->address)=ep;
     int rc=waitEvent(h,d->address,ep,last,bytes);
+    if (rc==TRANSFER_TIMEOUT) {
+        d->lost=1;
+        if (command(h,DISABLE_SLOT,d->address,0,0)<0) return failed(h);
+        h->dcbaa[d->address]=0;
+        return USB_ERROR;
+    }
     if (rc<0 && !h->dead && !recover(dev,index,ep)) return USB_ERROR;
     return rc;
 }
@@ -250,7 +261,7 @@ static int pollInput(UsbInput *in) {
     Device *dev=(Device *)in->device;
     Xhci *h=dev->host;
     Interrupt *q=in->pipe;
-    if (h->dead || !(*UsbReg(h->op,PORTSC+16*(dev->usb.port-1))&2)) return USB_ERROR;
+    if (dev->usb.lost || h->dead || !(*UsbReg(h->op,PORTSC+16*(dev->usb.port-1))&2)) return USB_ERROR;
     if (h->waiting) return 0;
     if (q->pending && consumeEvents(h,0,0,NULL,0)<0) return USB_ERROR;
     if (q->pending) return 0;
@@ -291,19 +302,55 @@ static int interruptIn(UsbInput *in) {
     return 1;
 }
 
-static void probe(Xhci *h,unsigned port,unsigned slots) {
+static unsigned rootStatus(UsbBus *bus,unsigned port) {
+    Xhci *h=(Xhci *)bus;
+    if (h->dead) return 0;
+    consumeEvents(h,0,0,NULL,0);
     volatile uint32_t *reg=UsbReg(h->op,PORTSC+16*(port-1));
-    if (!(*reg&1)) return;
-    unsigned speed=(*reg>>10)&15;
-    if (speed<4 || !(*reg&2)) {
+    unsigned value=*reg;
+    if (value&0xfe0000) *reg=value&0xfe0e00;
+    return (value&1)|((value>>1)&65536);
+}
+
+static unsigned reset(UsbBus *bus,unsigned port) {
+    Xhci *h=(Xhci *)bus;
+    volatile uint32_t *reg=UsbReg(h->op,PORTSC+16*(port-1));
+    if (!(*reg&1)) return 0;
+    if (((*reg>>10)&15)<4 || !(*reg&2)) {
         *reg=(*reg&0xe00)|(1u<<4);
-        if (!UsbWait(reg,0x12,2,500)) return;
+        if (!UsbWait(reg,0x12,2,500)) return 0;
         UsbDelay(15);
     }
-    speed=(*reg>>10)&15;
-    if (!speed) return;
+    return (*reg>>10)&15;
+}
+
+static int hubContext(UsbDevice *d) {
+    Device *dev=(Device *)d;
+    Xhci *h=dev->host;
+    uint32_t *slot=input(dev,1);
+    memcpy(slot,dev->output,12);
+    slot[0]|=1u<<26;
+    slot[1]|=d->ports<<24;
+    return command(h,CONFIGURE_EP,d->address,0,(uintptr_t)h->input)>=0;
+}
+
+static int removeDevice(UsbDevice *d) {
+    Xhci *h=((Device *)d)->host;
+    int safe=!h->dcbaa[d->address] || command(h,DISABLE_SLOT,d->address,0,0)>=0;
+    if (safe) h->dcbaa[d->address]=0;
+    Interrupt **link=&h->interrupts;
+    while (*link) {
+        if ((*link)->input->device==d) *link=(*link)->next;
+        else link=&(*link)->next;
+    }
+    return safe;
+}
+
+static UsbDevice *addressDevice(UsbBus *bus,UsbDevice *parent,unsigned p,unsigned speed) {
+    Xhci *h=(Xhci *)bus;
+    unsigned port=parent?parent->port:p;
     int id=command(h,ENABLE_SLOT,0,0,0);
-    if (id<=0 || (unsigned)id>slots) return;
+    if (id<=0 || (unsigned)id>h->slots) return NULL;
     Device *dev=UsbDma(sizeof *dev,16,h->low);
     if (!dev || !newRing(h,&dev->ring[0]) ||
         !(dev->output=UsbDma(4096,4096,h->low))) goto drop;
@@ -313,15 +360,24 @@ static void probe(Xhci *h,unsigned port,unsigned slots) {
         .interruptIn=interruptIn,.configure=configure,.clear=clear,.packetSize=packetSize};
     h->dcbaa[id]=(uintptr_t)dev->output;
     uint32_t *slot=input(dev,3);
-    slot[0]=(1u<<27)|(speed<<20);
+    if (parent) {
+        dev->usb.route=parent->route|(p<<(4*parent->depth));
+        if (speed<=2) {
+            dev->usb.tt=parent->speed==3?parent->address:parent->tt;
+            dev->usb.ttPort=parent->speed==3?p:parent->ttPort;
+        }
+    }
+    slot[0]=(1u<<27)|(speed<<20)|dev->usb.route;
+    slot[2]=dev->usb.tt|(dev->usb.ttPort<<8);
     slot[1]=port<<16;
     pipeContext(dev,0,1,4,dev->usb.mps,0);
     if (command(h,ADDRESS_DEVICE,id,0,(uintptr_t)h->input)<0) goto drop;
     UsbDelay(3);
-    UsbEnumerate(&dev->usb,"xHCI");
-    return;
+    return &dev->usb;
 drop:
-    command(h,DISABLE_SLOT,id,0,0);
+    if (command(h,DISABLE_SLOT,id,0,0)<0) bus->quarantine=1;
+    else h->dcbaa[id]=0;
+    return NULL;
 }
 
 static int ownership(uintptr_t base,unsigned offset) {
@@ -396,5 +452,8 @@ void XhciStart(uint16_t pci,uintptr_t base) {
         if (!(*reg&512)) *reg=512;
     }
     UsbDelay(100);
-    for (unsigned i=1;i<=ports && !h->dead;i++) probe(h,i,slots);
+    h->slots=slots;
+    h->bus=(UsbBus){.name="xHCI",.ports=ports,.status=rootStatus,.reset=reset,
+        .address=addressDevice,.remove=removeDevice,.hub=hubContext};
+    UsbRegister(&h->bus);
 }
