@@ -14,7 +14,7 @@ The interfaces and build target are specific to EFI64-DOS.
 | `sys/cam/scsi` | SCSI discovery, command construction and transfers |
 | `sys/dev/pci` | PCI class enumeration shared by storage and Ethernet |
 | `sys/geom` | Disk numbering, storage discovery, dispatch and write-through cache |
-| `sys/dev/usb/controller` | EHCI asynchronous schedule and xHCI command, event and endpoint rings |
+| `sys/dev/usb/controller` | EHCI periodic and asynchronous schedules and xHCI command, event and endpoint rings |
 | `sys/dev/usb/storage` | USB Mass Storage Bulk-Only Transport and SCSI binding |
 | `sys/dev/atkbdc` | PS/2 keyboard, mouse and controller reset |
 | `sys/dev/vt/hw/fb` | Framebuffer console, ANSI rendering and cursor |
@@ -73,6 +73,15 @@ space. The block cache and Setup use the existing disk API. Disks require
 512-byte sectors and a capacity representable in 32 bits of sectors.
 Hotplug, physical SAS adapters and VirtIO block devices are unsupported.
 
+### PS/2 reconnection
+
+The i8042 input worker enables scanning after an unsolicited keyboard
+self-test byte (`AA`) and releases stale PS/2 keys. A held Left Shift or
+an extended prefix takes precedence because Set 1 uses the same byte.
+A mouse reporting `AA 00` gets reporting re-enabled after 20 ms without
+a third packet byte. Devices that send no self-test cannot be detected
+this way. USB input remains active during PS/2 recovery.
+
 ### USB mass storage
 
 The [USB core](sys/dev/usb/usb.c) discovers PCI xHCI and EHCI controllers
@@ -95,9 +104,13 @@ Memory must be identity-mapped and DMA-coherent. For 32-bit controllers
 with a high kernel heap, a bounded 128 KiB fallback pool is available
 when the kernel image is below 4 GiB.
 
-External hubs, UAS, hotplug and USB HID are unsupported. Do not disconnect
-mounted drives. Controller takeover can interrupt firmware USB keyboard
-emulation. Use PS/2 or serial input. See the [QEMU instructions](https://github.com/EFI64-DOS/system#usb-mass-storage-in-qemu).
+[Boot-protocol HID](sys/dev/usb/hid.c) uses xHCI interrupt endpoints or
+the EHCI periodic schedule. Plug keyboards and relative mice directly into
+root ports before boot. EHCI supports high-speed devices only. Low and
+full-speed keyboards and mice need xHCI. The input worker polls completed
+reports and feeds the normal keyboard and pointer queues alongside PS/2.
+External hubs, UAS and hotplug are unsupported. Keep mounted drives attached.
+See the [QEMU instructions](https://github.com/EFI64-DOS/system#usb-mass-storage-in-qemu).
 
 ### Experimental FireWire storage
 

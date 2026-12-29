@@ -35,7 +35,7 @@ int UsbControl(UsbDevice *d,uint8_t type,uint8_t request,uint16_t value,uint16_t
     return d->transfer(d,&setup,0,length);
 }
 
-void UsbStorageInit(void) {
+void UsbInit(void) {
     PciScan scan={0};
     while (PciNextClass(&scan,256,0x0c)) {
         if (scan.subclass!=3) continue;

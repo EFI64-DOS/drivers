@@ -16,6 +16,9 @@ void KbdSecret(int enabled);
 void KbdBeginDesktop(void);
 int KbdPollEvent(KbdEvent *event);
 
+void UsbInputPoll(void);
+void KbdUsbScan(UINT8 code, int down);
+void MouseUsbReport(INT32 dx, INT32 dy, UINT8 buttons);
 VOID AtkbdcReboot(VOID);
 
 UINT8 MousePoll(INT32 *dx, INT32 *dy);

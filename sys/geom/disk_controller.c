@@ -60,7 +60,7 @@ BOOLEAN DiskControllerInit(VOID) {
     FireWireInit();
 #endif
     unsigned beforeUsb = scsiCount;
-    UsbStorageInit();
+    UsbInit();
     ahciCount = AhciDiskCount();
     if (ideCount) gActiveBus = DISK_BUS_IDE_PIO;
     else if (ahciCount) gActiveBus = DISK_BUS_AHCI_SATA;

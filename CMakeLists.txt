@@ -13,6 +13,7 @@ add_library(efi64dos_drivers OBJECT
     sys/geom/disk_controller.c
     sys/cam/scsi/scsi.c
     sys/dev/usb/usb.c
+    sys/dev/usb/hid.c
     sys/dev/usb/storage/umass.c
     sys/dev/usb/controller/ehci.c
     sys/dev/usb/controller/xhci.c

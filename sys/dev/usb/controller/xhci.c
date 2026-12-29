@@ -28,6 +28,8 @@ typedef struct {
     Ring commands, events;
     uint8_t *buffer;
     uint32_t *input;
+    struct Interrupt *interrupts;
+    volatile unsigned waiting;
 } Xhci;
 typedef struct {
     UsbDevice usb;
@@ -75,9 +77,40 @@ static int failed(Xhci *h) {
     return USB_ERROR;
 }
 
+typedef struct Interrupt {
+    struct Interrupt *next;
+    Ring ring;
+    UsbInput *input;
+    Trb *pending;
+    unsigned ep;
+    int length;
+} Interrupt;
+
+static void arm(Interrupt *q) {
+    UsbDevice *d=q->input->device;
+    Xhci *h=((Device *)d)->host;
+    q->pending=enqueue(&q->ring,(uintptr_t)(q->input->report+64),q->input->packet,NORMAL,IOC|4);
+    __asm__ volatile("sfence" ::: "memory");
+    *UsbReg(h->door,4*d->address)=q->ep;
+}
+
+// HID shares the event ring with storage. Retire the TD here, but let
+// the input worker consume its report before handing the buffer back.
+static int completeInput(Xhci *h,unsigned control,uint64_t ptr,unsigned code,unsigned left) {
+    for (Interrupt *q=h->interrupts;q;q=q->next) {
+        if ((control>>24)!=q->input->device->address || ((control>>16)&31)!=q->ep ||
+            ptr!=(uintptr_t)q->pending) continue;
+        q->length=(code==1 || code==13) && left<=q->input->packet ?
+                  (int)(q->input->packet-left) : USB_ERROR;
+        q->pending=NULL;
+        return 1;
+    }
+    return 0;
+}
+
 // One synchronous command or transfer per controller. A short control IN
 // data stage can post a second event before the status stage completes.
-static int waitEvent(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes) {
+static int consumeEvents(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes) {
     Ring *r=&h->events;
     unsigned start=ClockUptimeMs();
     int count=bytes;
@@ -85,6 +118,7 @@ static int waitEvent(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes)
         Trb *t=&r->base[r->pos];
         unsigned control=t->control;
         if ((control&1)!=r->cycle) {
+            if (!last) return 0;
             if (*UsbReg(h->op,USBSTS)&5) break;
             __asm__ volatile("pause");
             continue;
@@ -95,6 +129,7 @@ static int waitEvent(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes)
         if (++r->pos==TRBS) { r->pos=0; r->cycle^=1; }
         set64(h->interrupter,ERDP,(uintptr_t)&r->base[r->pos]|8);
         if (kind==PORT_EVENT) continue;
+        if (kind==TRANSFER_EVENT && completeInput(h,control,ptr,code,left)) continue;
         if (!ep && kind==COMMAND_EVENT && ptr==(uintptr_t)last) {
             if (code==1) return control>>24;
             FsSerialPrintf("USB: xHCI command %u error %u\n",(last->control>>10)&63,code);
@@ -110,10 +145,17 @@ static int waitEvent(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes)
     return failed(h);
 }
 
+static int waitEvent(Xhci *h,unsigned slot,unsigned ep,Trb *last,unsigned bytes) {
+    int rc=consumeEvents(h,slot,ep,last,bytes);
+    h->waiting=0;
+    return rc;
+}
+
 static int command(Xhci *h,unsigned type,unsigned slot,unsigned ep,uint64_t p) {
     if (h->dead) return USB_ERROR;
     Trb *t=enqueue(&h->commands,p,0,type,(slot<<24)|(ep<<16));
     __asm__ volatile("sfence" ::: "memory");
+    h->waiting=1;
     *UsbReg(h->door,0)=0;
     return waitEvent(h,0,0,t,0);
 }
@@ -149,6 +191,7 @@ static int transfer(UsbDevice *d,const UsbSetup *setup,unsigned pipe,unsigned by
         last=enqueue(r,(uintptr_t)d->buffer,bytes,NORMAL,IOC|(pipe?4:0));
     }
     __asm__ volatile("sfence" ::: "memory");
+    h->waiting=1;
     *UsbReg(h->door,4*d->address)=ep;
     int rc=waitEvent(h,d->address,ep,last,bytes);
     if (rc<0 && !h->dead && !recover(dev,index,ep)) return USB_ERROR;
@@ -203,6 +246,51 @@ static int configure(UsbDevice *d) {
     return command(h,CONFIGURE_EP,d->address,0,(uintptr_t)h->input)>=0;
 }
 
+static int pollInput(UsbInput *in) {
+    Device *dev=(Device *)in->device;
+    Xhci *h=dev->host;
+    Interrupt *q=in->pipe;
+    if (h->dead || !(*UsbReg(h->op,PORTSC+16*(dev->usb.port-1))&2)) return USB_ERROR;
+    if (h->waiting) return 0;
+    if (q->pending && consumeEvents(h,0,0,NULL,0)<0) return USB_ERROR;
+    if (q->pending) return 0;
+    int n=q->length;
+    if (n<0) return n;
+    memcpy(in->report,in->report+64,n);
+    arm(q);
+    return n;
+}
+
+static int interruptIn(UsbInput *in) {
+    Device *dev=(Device *)in->device;
+    Xhci *h=dev->host;
+    Interrupt *q=UsbDma(sizeof *q,16,h->low);
+    if (!q || !newRing(h,&q->ring) || !(in->report=UsbDma(128,64,h->low))) return 0;
+    unsigned ep=2*in->endpoint+1, interval=in->interval-1;
+    if (dev->usb.speed<3) {
+        interval=3;
+        for (unsigned n=in->interval;n>1;n>>=1) ++interval;
+    }
+    uint32_t *slot=input(dev,1|(1u<<ep));
+    memcpy(slot,dev->output,12);
+    if ((slot[0]>>27)<ep) slot[0]=(slot[0]&0x07ffffff)|(ep<<27);
+    uint32_t *ctx=slot+ep*h->stride;
+    uintptr_t addr=(uintptr_t)q->ring.base|1;
+    ctx[0]=interval<<16;
+    ctx[1]=(in->packet<<16)|(7<<3)|(3<<1);
+    ctx[2]=addr; ctx[3]=addr>>32;
+    ctx[4]=in->packet*65537u;
+    if (command(h,CONFIGURE_EP,dev->usb.address,0,(uintptr_t)h->input)<0) return 0;
+    q->input=in;
+    q->ep=ep;
+    q->next=h->interrupts;
+    h->interrupts=q;
+    in->pipe=q;
+    in->poll=pollInput;
+    arm(q);
+    return 1;
+}
+
 static void probe(Xhci *h,unsigned port,unsigned slots) {
     volatile uint32_t *reg=UsbReg(h->op,PORTSC+16*(port-1));
     if (!(*reg&1)) return;
@@ -213,7 +301,7 @@ static void probe(Xhci *h,unsigned port,unsigned slots) {
         UsbDelay(15);
     }
     speed=(*reg>>10)&15;
-    if (speed==2 || !speed) return;
+    if (!speed) return;
     int id=command(h,ENABLE_SLOT,0,0,0);
     if (id<=0 || (unsigned)id>slots) return;
     Device *dev=UsbDma(sizeof *dev,16,h->low);
@@ -222,7 +310,7 @@ static void probe(Xhci *h,unsigned port,unsigned slots) {
     dev->host=h;
     dev->usb=(UsbDevice){.port=port,.address=id,.speed=speed,.buffer=h->buffer,
         .mps=speed>=4 ? 512 : speed==3 ? 64 : 8,.transfer=transfer,
-        .configure=configure,.clear=clear,.packetSize=packetSize};
+        .interruptIn=interruptIn,.configure=configure,.clear=clear,.packetSize=packetSize};
     h->dcbaa[id]=(uintptr_t)dev->output;
     uint32_t *slot=input(dev,3);
     slot[0]=(1u<<27)|(speed<<20);

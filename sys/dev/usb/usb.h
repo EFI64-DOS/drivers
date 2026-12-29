@@ -19,6 +19,17 @@ typedef struct {
     uint8_t address, burst;
     uint16_t packet;
 } UsbEndpoint;
+typedef struct UsbInput {
+    UsbDevice *device;
+    unsigned endpoint, packet, interval, protocol, interface;
+    uint8_t *report;
+    int (*poll)(struct UsbInput *);
+    void *pipe;
+    uint8_t previous[8];
+    unsigned repeatAt;
+    uint8_t repeat;
+} UsbInput;
+int UsbHidAttach(UsbDevice *d, const char *name, unsigned size);
 struct UsbDevice {
     unsigned port, speed, address, mps;
     uint8_t interface;
@@ -26,11 +37,12 @@ struct UsbDevice {
     uint8_t *buffer;
     // Transfers use the controller's aligned buffer, never caller memory.
     int (*transfer)(UsbDevice *, const UsbSetup *, unsigned pipe, unsigned bytes);
+    int (*interruptIn)(UsbInput *);
     int (*configure)(UsbDevice *);
     int (*clear)(UsbDevice *,unsigned pipe);
     int (*packetSize)(UsbDevice *);
 };
-void UsbStorageInit(void);
+void UsbInit(void);
 void UsbEnumerate(UsbDevice *d, const char *name);
 void EhciStart(uint16_t pci,uintptr_t base);
 void XhciStart(uint16_t pci,uintptr_t base);

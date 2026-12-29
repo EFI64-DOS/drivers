@@ -112,7 +112,8 @@ void UsbEnumerate(UsbDevice *d,const char *name) {
     if (UsbControl(d,0x80,6,0x200,0,9)!=9 || b[0]!=9 || b[1]!=2) return;
     unsigned size=b[2]|b[3]<<8;
     if (size<9 || size>USB_IO || UsbControl(d,0x80,6,0x200,0,size)!=(int)size ||
-        b[0]!=9 || b[1]!=2 || !endpoints(d,size)) return;
+        b[0]!=9 || b[1]!=2) return;
+    if (!endpoints(d,size)) { UsbHidAttach(d,name,size); return; }
     uint8_t config=b[5];
     if (!config || !d->configure(d) || UsbControl(d,0,9,config,0,0)!=0) return;
     int rc=UsbControl(d,0xa1,0xfe,0,d->interface,1);

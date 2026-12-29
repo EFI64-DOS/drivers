@@ -9,6 +9,7 @@
 #include "serial.h"
 #include "font.h"
 #include "thread.h"
+#include "clock.h"
 
 #define KBD_DATA_PORT   0x60
 #define KBD_STATUS_PORT 0x64
@@ -52,7 +53,7 @@ static const UINT8 specialKeys[256] = {
 
 static KbdStream *streams[TTY_SLOTS];
 #define activeStream streams[TtyVisible()]
-static BOOLEAN held[256];
+static BOOLEAN held[256], psHeld[256], usbHeld[256];
 static int secret[TTY_SLOTS];
 static UINT8 pauseIndex;
 
@@ -121,7 +122,7 @@ static BOOLEAN KbdQueuePop(CHAR8 *out) {
     return TRUE;
 }
 
-static CHAR8 KbdTranslateScanCode(UINT8 ScanCode) {
+static CHAR8 KbdTranslateScanCode(UINT8 ScanCode, BOOLEAN usb) {
     // Pause has a six-byte make sequence and no separate break.
     static const UINT8 pause[] = {0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5};
     if (pauseIndex && ScanCode != pause[pauseIndex]) pauseIndex = 0;
@@ -148,7 +149,8 @@ static CHAR8 KbdTranslateScanCode(UINT8 ScanCode) {
     if (down && key >= KBD_F1 && key <= KBD_F12 &&
         (held[KBD_LCTRL] || held[KBD_RCTRL]) && (held[KBD_LALT] || held[KBD_RALT]) &&
         TtyRequest(key-KBD_F1)) return 0;
-    KeyTransition(key, down);
+    (usb ? usbHeld : psHeld)[key] = down;
+    KeyTransition(key, psHeld[key] || usbHeld[key]);
 
     if (mExtended) {
         mExtended = FALSE;
@@ -257,16 +259,44 @@ static BOOLEAN MouseCommand(UINT8 command) {
     return FALSE;
 }
 
+// Feed a complete Set 1 key without consuming a partial PS/2 prefix.
+void KbdUsbScan(UINT8 code,int down) {
+    if (code==0xff) {
+        KeyTransition(KBD_PAUSE,down);
+        return;
+    }
+    BOOLEAN extended=mExtended;
+    UINT8 pause=pauseIndex;
+    pauseIndex=0;
+    mExtended=!!(code&128);
+    CHAR8 ch=KbdTranslateScanCode((code&127)|(down?0:128),TRUE);
+    if (ch) KbdQueuePush(ch);
+    mExtended=extended;
+    pauseIndex=pause;
+}
+
+static UINT8 psButtons,usbButtons;
+static void MouseMotion(INT32 dx,INT32 dy);
+void MouseUsbReport(INT32 dx, INT32 dy, UINT8 buttons) {
+    usbButtons=buttons;
+    MouseMotion(dx,dy);
+}
+
 static VOID MouseByte(UINT8 value) {
     if (!mouseIndex && !(value & 8)) return;
     mousePacket[mouseIndex++] = value;
     if (mouseIndex != 3) return;
     mouseIndex = 0;
     UINT8 flags = mousePacket[0];
-    mouseButtons = flags & 3;
+    psButtons = flags & 7;
     INT32 dx = (flags & 0x40) ? 0 : (INT32)mousePacket[1] - ((flags & 16) ? 256 : 0);
     INT32 dy = (flags & 0x80) ? 0 : ((flags & 32) ? 256 : 0) - (INT32)mousePacket[2];
 
+    MouseMotion(dx,dy);
+}
+
+static void MouseMotion(INT32 dx,INT32 dy) {
+    mouseButtons=psButtons|usbButtons;
     // Combine motion only within the same button state. On overflow replace
     // the newest event so that a final button release is always delivered.
     UINT8 last = mouseTail - 1;
@@ -283,17 +313,86 @@ static VOID MouseByte(UINT8 value) {
     *event = (MouseEvent){dx, dy, mouseButtons};
 }
 
+// A reconnected PS/2 device sends BAT success (AA). A mouse also
+// sends ID 00, then waits for Enable Reporting. Keep command replies
+// in the normal FIFO demultiplexer so one port cannot steal input.
+typedef struct {
+    unsigned sent;
+    unsigned attempts;
+} EnableRequest;
+
+static EnableRequest enable[2];
+static unsigned mouseLastByte;
+
+static void EnableReporting(unsigned aux) {
+    EnableRequest *r = enable + aux;
+    if (r->attempts >= 3 ||
+        (aux && !ControllerWrite(KBD_CMD_PORT, 0xd4)) ||
+        !ControllerWrite(KBD_DATA_PORT, 0xf4)) {
+        r->attempts = 0;
+        return;
+    }
+    r->attempts++;
+    r->sent = ClockUptimeMs();
+}
+
+static void Ps2Byte(unsigned aux, UINT8 data) {
+    EnableRequest *r = enable + aux;
+    if (r->attempts && (data == 0xfa || data == 0xfe)) {
+        if (data == 0xfe) EnableReporting(aux);
+        else r->attempts = 0;
+        return;
+    }
+    if (aux) {
+        mouseLastByte = ClockUptimeMs();
+        MouseByte(data);
+        return;
+    }
+    // Set 1 also uses AA for Left Shift break and E0 AA in Print Screen.
+    if (data == 0xaa && !psHeld[KBD_LSHIFT] && !mExtended) {
+        pauseIndex = 0;
+        for (unsigned key = 1; key < 256; ++key) {
+            if (!psHeld[key]) continue;
+            psHeld[key] = FALSE;
+            KeyTransition(key, usbHeld[key]);
+        }
+        r->attempts = 0;
+        EnableReporting(0);
+        return;
+    }
+    CHAR8 ch = KbdTranslateScanCode(data, FALSE);
+    if (ch) KbdQueuePush(ch);
+}
+
+static void Ps2Idle(void) {
+    unsigned now = ClockUptimeMs();
+    // AA 00 can begin a real three-byte motion packet. Only recognize
+    // the two-byte BAT after the FIFO drains and the line stays idle.
+    if (mouseIndex && now - mouseLastByte >= 20) {
+        if (mouseIndex == 2 && mousePacket[0] == 0xaa && mousePacket[1] == 0) {
+            psButtons = 0;
+            MouseMotion(0, 0);
+            enable[1].attempts = 0;
+            EnableReporting(1);
+        }
+        mouseIndex = 0;
+    }
+    for (unsigned aux = 0; aux < 2; ++aux)
+        if (enable[aux].attempts && ClockUptimeMs() - enable[aux].sent >= 100)
+            EnableReporting(aux);
+}
+
 static void DrainInput(void) {
+    UsbInputPoll();
     // Bound IRQ time even if a controller continuously reports data.
     for (UINTN i = 0; i < 64; ++i) {
         UINT8 status = inb(KBD_STATUS_PORT);
-        if (!(status & 1)) break;
-        UINT8 data = inb(KBD_DATA_PORT);
-        if (status & 0x20) MouseByte(data);
-        else {
-            CHAR8 ch = KbdTranslateScanCode(data);
-            if (ch) KbdQueuePush(ch);
+        if (status == 0xff) break;
+        if (!(status & 1)) {
+            Ps2Idle();
+            break;
         }
+        Ps2Byte(!!(status & 0x20), inb(KBD_DATA_PORT));
     }
     for (UINTN i = 0; i < 16; ++i) {
         CHAR8 ch;
@@ -415,21 +514,23 @@ VOID AtkbdcReboot(VOID) {
 }
 
 VOID KbdInit(VOID) {
-    while (inb(KBD_STATUS_PORT) & 0x01) {
+    for (unsigned i=0;i<64;i++) {
+        UINT8 status=inb(KBD_STATUS_PORT);
+        if (status==0xff) return; // No i8042 on USB-only machines.
+        if (!(status&1)) break;
         (VOID)inb(KBD_DATA_PORT);
     }
-    while (inb(KBD_STATUS_PORT) & 0x02) { }
-    outb(KBD_CMD_PORT, 0xAE);
+    if (!ControllerWrite(KBD_CMD_PORT,0xAE)) return;
     if (ControllerWrite(KBD_CMD_PORT, 0xA8) && MouseCommand(0xF6))
         MouseCommand(0xF4);
 }
 
 VOID KbdReset(VOID) {
     UINT64 flags = InputLock();
-    mouseIndex = mouseButtons = 0;
+    mouseIndex = mouseButtons = psButtons = usbButtons = 0;
     mouseHead = mouseTail = 0;
     gKeyHead = gKeyTail = 0;
-    for (unsigned i = 0; i < 256; ++i) held[i] = FALSE;
+    for (unsigned i = 0; i < 256; ++i) held[i] = psHeld[i] = usbHeld[i] = FALSE;
     if (activeStream) activeStream->overflow = TRUE;
     pauseIndex = 0;
     mCapsLock = FALSE;
