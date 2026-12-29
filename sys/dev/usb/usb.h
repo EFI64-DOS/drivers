@@ -47,6 +47,7 @@ void UsbPoll(void);
 int UsbScanning(void);
 void UsbHidDetach(UsbDevice *);
 
+void UsbOhciStart(uint16_t pci,uintptr_t base);
 void UhciStart(uint16_t pci);
 struct UsbDevice {
     UsbBus *bus;

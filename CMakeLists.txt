@@ -15,6 +15,7 @@ add_library(efi64dos_drivers OBJECT
     sys/dev/usb/usb.c
     sys/dev/usb/hid.c
     sys/dev/usb/storage/umass.c
+    sys/dev/usb/controller/ohci.c
     sys/dev/usb/controller/uhci.c
     sys/dev/usb/controller/ehci.c
     sys/dev/usb/controller/xhci.c

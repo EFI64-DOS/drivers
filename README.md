@@ -14,7 +14,7 @@ The interfaces and build target are specific to EFI64-DOS.
 | `sys/cam/scsi` | SCSI discovery, command construction and transfers |
 | `sys/dev/pci` | PCI class enumeration shared by storage and Ethernet |
 | `sys/geom` | Disk numbering, storage discovery, dispatch and write-through cache |
-| `sys/dev/usb/controller` | xHCI rings, EHCI schedules and UHCI companion support |
+| `sys/dev/usb/controller` | xHCI, EHCI, UHCI and OHCI host controllers |
 | `sys/dev/usb/storage` | USB Mass Storage Bulk-Only Transport and SCSI binding |
 | `sys/dev/atkbdc` | PS/2 keyboard, mouse and controller reset |
 | `sys/dev/vt/hw/fb` | Framebuffer console, ANSI rendering and cursor |
@@ -84,13 +84,15 @@ this way. USB input remains active during PS/2 recovery.
 
 ### USB mass storage
 
-The [USB core](sys/dev/usb/usb.c) discovers PCI xHCI and EHCI controllers
-at boot. The kernel I/O worker checks root and hub ports about every
+The [USB core](sys/dev/usb/usb.c) discovers PCI xHCI, EHCI, UHCI and
+OHCI controllers at boot. The kernel I/O worker checks root and hub ports about every
 250 ms. It powers hub ports, resets new devices and removes children
 before their parent hub. xHCI uses route strings for downstream devices.
 EHCI handles high-speed devices and split transfers through high-speed
-hubs. Full- and low-speed root devices need a UHCI companion or xHCI.
-OHCI companions are unsupported.
+hubs. EHCI hands full- and low-speed root devices to UHCI or
+[OHCI](sys/dev/usb/controller/ohci.c) companions before the kernel scans
+their ports. OHCI also operates independently, polling interrupt endpoints
+for keyboards and mice and using bulk transfers for full-speed storage.
 Firmware must support the boot device until the kernel takes ownership.
 
 The [mass-storage driver](sys/dev/usb/storage/umass.c) selects a transparent

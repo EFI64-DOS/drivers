@@ -72,26 +72,28 @@ int UsbControl(UsbDevice *d,uint8_t type,uint8_t request,uint16_t value,uint16_t
 }
 
 void UsbInit(void) {
-    PciScan scan={0};
-    while (PciNextClass(&scan,256,0x0c)) {
-        if (scan.subclass!=3) continue;
-        unsigned mode=(PciReadConfig(scan.bdf,8)>>8)&255;
-        if (mode!=0x20 && mode!=0x30) continue;
-        uint32_t bar=PciReadConfig(scan.bdf,16);
-        if ((bar&7)!=0 && (bar&7)!=4) continue;
-        uintptr_t base=bar&~15u;
-        if (bar&4) base|=(uint64_t)PciReadConfig(scan.bdf,20)<<32;
-        if (!base || !VmmIdentityRange(base,256)) continue;
-        uint16_t cmd=PciReadConfig(scan.bdf,4);
-        PciSetCommand(scan.bdf,cmd|0x402); // MMIO, mask legacy interrupts
-        FsSerialPrintf("USB: %s controller at PCI %x\n",mode==0x30?"xHCI":"EHCI",scan.bdf);
-        if (mode==0x30) XhciStart(scan.bdf,base);
-        else EhciStart(scan.bdf,base);
+    // EHCI routes full/low speed ports before companions inspect them.
+    for (unsigned companion=0;companion<=1;companion++) {
+        PciScan scan={0};
+        while (PciNextClass(&scan,256,0x0c)) {
+            if (scan.subclass!=3) continue;
+            unsigned mode=(PciReadConfig(scan.bdf,8)>>8)&255;
+            if ((mode<0x20)!=companion) continue;
+            if (!mode) { UhciStart(scan.bdf); continue; }
+            if (mode!=0x10 && mode!=0x20 && mode!=0x30) continue;
+            uint32_t bar=PciReadConfig(scan.bdf,16);
+            if ((bar&7)!=0 && (bar&7)!=4) continue;
+            uintptr_t base=bar&~15u;
+            if (bar&4) base|=(uint64_t)PciReadConfig(scan.bdf,20)<<32;
+            if (!base || !VmmIdentityRange(base,256)) continue;
+            PciSetCommand(scan.bdf,PciReadConfig(scan.bdf,4)|0x402);
+            const char *name=mode==0x30?"xHCI":mode==0x20?"EHCI":"OHCI";
+            FsSerialPrintf("USB: %s controller at PCI %x\n",name,scan.bdf);
+            if (mode==0x30) XhciStart(scan.bdf,base);
+            else if (mode==0x20) EhciStart(scan.bdf,base);
+            else UsbOhciStart(scan.bdf,base);
+        }
     }
-    // Hand off full/low speed devices before scanning companion ports.
-    scan=(PciScan){0};
-    while (PciNextClass(&scan,256,0x0c))
-        if (scan.subclass==3 && !((PciReadConfig(scan.bdf,8)>>8)&255)) UhciStart(scan.bdf);
 }
 
 static UsbBus *buses;

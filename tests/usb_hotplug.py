@@ -16,7 +16,12 @@ def run(mode, work):
     args = ["qemu-system-x86_64", "-machine", "pc,i8042=off", "-m", "512",
             "-display", "none", "-no-reboot", "-monitor", "stdio", "-serial", f"file:{log}",
             "-drive", f"file={BUILD}/efi64dos.img,if=ide,format=raw,snapshot=on"]
-    if mode == "companion":
+    if mode == "ohci":
+        args += ["-device", "pci-ohci,id=h,num-ports=4"]
+    elif mode == "ohci-companion":
+        args += ["-device", "ich9-usb-ehci1,id=h",
+                 "-device", "pci-ohci,masterbus=h.0,firstport=0,num-ports=6"]
+    elif mode == "companion":
         args += ["-device", "ich9-usb-ehci1,id=h,addr=1d.7,multifunction=on"]
         for i in range(3):
             args += ["-device", f"ich9-usb-uhci{i+1},multifunction=on,addr=1d.{i},"
@@ -57,7 +62,7 @@ def run(mode, work):
         wait("disconnected address")
         if hub:
             send("device_add usb-hub,id=hub,bus=h.0,port=1,ports=4")
-            wait("4 ports")
+            wait("OHCI hub" if mode.startswith("ohci") else "4 ports")
         prefix = "1." if hub else ""
         for n in range(2):
             for i, (kind, opts) in enumerate([("kbd", ""), ("mouse", ""),
@@ -65,6 +70,10 @@ def run(mode, work):
                 send(f"device_add usb-{kind},id=p{i},bus=h.0,port={prefix}{i}{opts}")
             wait("HID keyboard", n+2)
             wait("HID mouse", n+1)
+            if mode.startswith("ohci"):
+                wait("OHCI port 1 HID keyboard", n+1)
+                wait("OHCI port 1 HID mouse", n+1)
+                wait("OHCI port 1 mass storage", n+1)
             wait("EFS mount: E:", n+1)
             time.sleep(.6)
             type_line(f"echo disk{n} >/mnt/e/probe")
@@ -88,6 +97,6 @@ def run(mode, work):
 
 
 if __name__ == "__main__":
-    for controller in sys.argv[2:] or ["xhci", "ehci", "companion"]:
+    for controller in sys.argv[2:] or ["xhci", "ehci", "companion", "ohci", "ohci-companion"]:
         with tempfile.TemporaryDirectory() as tmp:
             run(controller, Path(tmp))
