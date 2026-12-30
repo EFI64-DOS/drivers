@@ -4,6 +4,7 @@
 #include <string.h>
 #include "bootinfo.h"
 #include "font.h"
+#include <efi64dos/console_palette.h>
 #include "os_api.h"
 #include "tty.h"
 #include "vmm.h"
@@ -23,6 +24,10 @@ int WindowScreenRead(unsigned tty,void *out,unsigned sequence) {
     if (sequence==t->sequence) return 0;
     memcpy(out,t,sizeof *t);
     return 1;
+}
+
+int ConsoleHasFramebuffer(void) {
+    return nativeScreen.pixels!=NULL;
 }
 
 unsigned ConsoleDimensions(void) {
@@ -186,31 +191,11 @@ void ScrollUp(void) {
     }
 }
 
-// Standard 16-color CGA/EGA/VGA 32-bit XRGB palette
-static const UINT32 kVgaPalette[16] = {
-    0x00000000, // 0: Black
-    0x000000AA, // 1: Blue
-    0x0000AA00, // 2: Green
-    0x0000AAAA, // 3: Cyan
-    0x00AA0000, // 4: Red
-    0x00AA00AA, // 5: Magenta
-    0x00AA5500, // 6: Brown
-    0x00AAAAAA, // 7: Light Gray
-    0x00555555, // 8: Dark Gray
-    0x005555FF, // 9: Light Blue
-    0x0055FF55, // 10: Light Green
-    0x0055FFFF, // 11: Light Cyan
-    0x00FF5555, // 12: Light Red
-    0x00FF55FF, // 13: Light Magenta
-    0x00FFFF55, // 14: Yellow
-    0x00FFFFFF  // 15: White
-};
-
 // Native text output can split a CSI sequence across several writes.
 static struct {
     enum { TEXT, ESCAPE, CSI, DISCARD } state;
     UINT32 params[16], index, savedX, savedY;
-    UINT8 fg, bg;
+    UINT32 fg, bg; // Palette index or tagged 24-bit RGB.
     BOOLEAN privateMode, bright, reverse, wrap, visible;
     // Keep the saved pixels with the terminal when switching virtual screens.
     BOOLEAN drawn;
@@ -225,6 +210,13 @@ typedef struct {
     __typeof__(ansi) parser;
 } VirtualScreen;
 static VirtualScreen screens[TTY_SLOTS];
+
+// Only the page-aligned, zero-padded virtual consoles own the last
+// partial page. Never expose bytes past the hardware aperture.
+int ConsoleOwnsBuffer(const volatile void *pixels) {
+    unsigned tty=TtyCurrent();
+    return tty<TTY_COUNT && pixels && screens[tty].pixels==pixels;
+}
 
 void WindowScreenReset(unsigned tty) {
     OsTextScreen *t=terminals+(tty-TTY_COUNT);
@@ -329,10 +321,10 @@ void ConsoleClear(void) {
     ConsoleResetAnsi();
 }
 
-static UINT32 ConsoleColor(UINT8 index) {
-    // ANSI orders red before blue. VGA uses the opposite order.
-    static const UINT8 vga[] = {0, 4, 2, 6, 1, 5, 3, 7};
-    UINT32 rgb = kVgaPalette[vga[index & 7] | (index & 8)];
+#define DIRECT_RGB 0x01000000u
+
+static UINT32 ConsoleColor(UINT32 index) {
+    UINT32 rgb = (index & DIRECT_RGB) ? index & 0xffffff : EdosConsoleRGB(index);
     if (textScreen || !nativeScreen.redFirst) return rgb;
     return ((rgb & 255) << 16) | (rgb & 0xff00) | (rgb >> 16);
 }
@@ -353,14 +345,20 @@ static void SetAttributes(void) {
         else if (p == 39) ansi.fg = 7;
         else if (p == 49) ansi.bg = 0;
         else if (p == 38 || p == 48) {
-            // Skip unsupported extended colors as a group.
+            UINT32 *target = p == 38 ? &ansi.fg : &ansi.bg;
             if (++i > ansi.index) break;
-            if (ansi.params[i] == 5) ++i;
-            else if (ansi.params[i] == 2) i += 3;
-            else break;
+            if (ansi.params[i] == 5) {
+                if (++i > ansi.index) break;
+                if (ansi.params[i] < 256) *target = ansi.params[i];
+            } else if (ansi.params[i] == 2) {
+                if (i + 3 > ansi.index) break;
+                UINT32 r = ansi.params[i+1], g = ansi.params[i+2], b = ansi.params[i+3];
+                if ((r | g | b) < 256) *target = DIRECT_RGB | (r << 16) | (g << 8) | b;
+                i += 3;
+            } else break;
         }
     }
-    UINT32 fg = ConsoleColor(ansi.fg | (ansi.bright ? 8 : 0));
+    UINT32 fg = ConsoleColor(ansi.fg < 8 && ansi.bright ? ansi.fg + 8 : ansi.fg);
     UINT32 bg = ConsoleColor(ansi.bg);
     gFgColor = ansi.reverse ? bg : fg;
     gBgColor = ansi.reverse ? fg : bg;
@@ -641,9 +639,9 @@ void kprintf(const char * restrict format, ...) {
     char message[512];
     __builtin_va_list copy;
     __builtin_va_copy(copy,args);
-    if (vsnprintf(message,sizeof message,format,copy)>0) KlogWrite(message);
+    int displayed = vsnprintf(message,sizeof message,format,copy)>0 && KlogWrite(message);
     __builtin_va_end(copy);
-    kvprintf(format, args);
+    if (!displayed) kvprintf(format, args);
     __builtin_va_end(args);
 }
 

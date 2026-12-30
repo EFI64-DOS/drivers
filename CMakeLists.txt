@@ -22,6 +22,7 @@ add_library(efi64dos_drivers OBJECT
     sys/dev/ata/ata.c
     sys/dev/ahci/ahci.c
     sys/dev/virtio/scsi/virtio_scsi.c
+    sys/dev/virtio/virtio_rng.c
     sys/dev/atkbdc/keyboard.c
     sys/dev/uart/serial.c
     sys/dev/vt/hw/fb/basic_io.c
