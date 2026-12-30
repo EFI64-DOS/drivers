@@ -197,6 +197,11 @@ static CHAR8 KbdTranslateScanCode(UINT8 ScanCode, BOOLEAN usb) {
 
     CHAR8 Ch = (held[KBD_LSHIFT] || held[KBD_RSHIFT]) ? mScanCodeSet1Shift[ScanCode] : mScanCodeSet1[ScanCode];
 
+    if (Ch=='\t' && (held[KBD_LSHIFT] || held[KBD_RSHIFT])) {
+        KbdQueueStr("\x1b[Z");
+        return 0;
+    }
+
     // Console shortcuts use ASCII control codes. Raw key events stay unchanged.
     if ((held[KBD_LCTRL] || held[KBD_RCTRL]) &&
         ((Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z')))
