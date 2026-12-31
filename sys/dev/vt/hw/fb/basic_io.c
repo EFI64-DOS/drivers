@@ -19,6 +19,21 @@ static UINT32 gFbHeight = 0;
 static OsFramebuffer nativeScreen;
 static OsTextScreen terminals[TTY_SLOTS-TTY_COUNT],*textScreen;
 
+// Only the desktop process that attached this terminal can drain it.
+typedef struct {
+    unsigned in,out;
+    char bytes[32768];
+} OutputQueue;
+static OutputQueue output[TTY_SLOTS-TTY_COUNT];
+
+int WindowDrain(unsigned tty,char *dst) {
+    OutputQueue *q=output+(tty-TTY_COUNT);
+    unsigned n=q->in-q->out;
+    if (n>WT_CHUNK) n=WT_CHUNK;
+    for (unsigned i=0;i<n;i++) dst[i]=q->bytes[q->out++%sizeof q->bytes];
+    return n;
+}
+
 int WindowScreenRead(unsigned tty,void *out,unsigned sequence) {
     OsTextScreen *t=terminals+(tty-TTY_COUNT);
     if (sequence==t->sequence) return 0;
@@ -100,6 +115,10 @@ void ConsoleInit(const BootInfo *Info) {
 }
 
 static const UINT8 *GetGlyphRows(CHAR8 ch, UINT8 boxRows[16]) {
+    if ((UINT8)ch == 0xF9) {
+        static const UINT8 dot[16] = {0,0,0,0,0,0x3c,0x7e,0x7e,0x7e,0x7e,0x3c};
+        return dot;
+    }
     memset(boxRows, 0, 16);
     const UINT8 *glyph = NULL;
 
@@ -221,6 +240,7 @@ int ConsoleOwnsBuffer(const volatile void *pixels) {
 void WindowScreenReset(unsigned tty) {
     OsTextScreen *t=terminals+(tty-TTY_COUNT);
     memset(t,0,sizeof *t);
+    output[tty-TTY_COUNT].in=output[tty-TTY_COUNT].out=0;
     t->sequence=1;
     screens[tty]=(VirtualScreen){.fg=0xaaaaaa,.parser={.fg=7,.visible=TRUE}};
 }
@@ -260,7 +280,8 @@ void ConsoleBind(unsigned tty) {
 }
 
 void ConsolePresent(unsigned tty) {
-    UINT32 *src = screens[tty].pixels, *dst = nativeScreen.pixels;
+    UINT32 *src = screens[tty].pixels;
+    volatile UINT32 *dst = nativeScreen.pixels;
     size_t count = (size_t)gFbStride*gFbHeight;
     __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(count) : : "memory");
 }
@@ -490,7 +511,14 @@ static void ConsoleByte(CHAR8 ch) {
 
 void ConsoleWrite(const char *text, UINTN length) {
     if ((!textScreen && !gFbBase) || !gCols || !gRows) return;
-    if (textScreen) textScreen->sequence++;
+    if (textScreen) {
+        OutputQueue *q=output+(textScreen-terminals);
+        for (UINTN i=0;i<length;i++) {
+            if (q->in-q->out==sizeof q->bytes) q->out++;
+            q->bytes[q->in++%sizeof q->bytes]=text[i];
+        }
+        textScreen->sequence++;
+    }
     PaintCursor(FALSE);
     for (UINTN i = 0; i < length; ++i) ConsoleByte((CHAR8)text[i]);
     PaintCursor(TRUE);

@@ -25,6 +25,7 @@ BOOLEAN DiskIdentify(unsigned disk, UINT32 *sectors, char model[41], char serial
 BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buffer);
 
 void DiskInvalidate(unsigned disk, UINT64 lba, UINT32 count);
+UINT32 DiskBufferKiB(void);
 void DiskCacheStats(UINT64 *hits,UINT64 *misses);
 BOOLEAN DiskFlush(unsigned disk);
 BOOLEAN DiskWriteSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, const VOID *Buffer);

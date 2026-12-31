@@ -157,6 +157,12 @@ typedef struct {
 static CacheLine cache[CACHE_LINES];
 static UINT64 hits, misses, sequence;
 
+UINT32 DiskBufferKiB(void) {
+    UINT32 occupied=0;
+    for (unsigned i=0;i<CACHE_LINES;i++) if (cache[i].valid) occupied++;
+    return occupied * (sizeof cache[0].data / 1024);
+}
+
 void DiskCacheStats(UINT64 *h,UINT64 *m) {
     *h=hits;
     *m=misses;

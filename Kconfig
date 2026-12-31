@@ -1,0 +1,3 @@
+config EFI64DOS_FIREWIRE
+    bool "OHCI-1394 FireWire and SBP-2 storage"
+    default y if !MINIMAL
